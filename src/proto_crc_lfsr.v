@@ -52,7 +52,7 @@ module proto_crc_lfsr (
 
     wire [31:0] active_mask;
     wire [31:0] reflected_state;
-
+    /*
     function [31:0] width_mask;
         input [4:0] wm1;
         begin
@@ -60,6 +60,17 @@ module proto_crc_lfsr (
                 width_mask = 32'hFFFF_FFFF;
             else
                 width_mask = (32'h0000_0001 << (wm1 + 1'b1)) - 1'b1;
+        end
+    endfunction
+    */
+    function [31:0] width_mask;
+        input [4:0] wm1;
+        integer k;
+        begin
+            // wm1 encodes width minus one. Bit k is active iff k <= wm1.
+            // Constant bit positions avoid a shared variable shifter on CRC_READ.
+            for (k = 0; k < 32; k = k + 1)
+                width_mask[k] = (wm1 >= k[4:0]);
         end
     endfunction
 
