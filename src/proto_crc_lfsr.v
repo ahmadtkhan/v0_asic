@@ -35,6 +35,7 @@ module proto_crc_lfsr (
     output reg         busy,
     output reg         done,
     output wire [31:0] state_value,
+    output wire        can_crc_ready,
     output wire [31:0] result_value
 );
 
@@ -116,6 +117,10 @@ module proto_crc_lfsr (
             end
         end
     endfunction
+
+    // Framed CAN consumes the raw state. Reflection and xor_out apply only to CRC_READ.
+    assign can_crc_ready = (width_m1 == 5'd14) && !lsb_first &&
+                           (polynomial[14:0] == 15'h4599) && (init_value[14:0] == 0);
 
     assign active_mask     = width_mask(width_m1);
     assign reflected_state = reflect_active(lfsr_state, width_m1);

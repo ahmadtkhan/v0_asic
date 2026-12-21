@@ -38,6 +38,9 @@ module proto_can_timing (
     input  wire       tx_start,
     input  wire       rx_start,
     input  wire       stream_stop,
+    input  wire       frame_mode,
+    input  wire       frame_sync,
+    input  wire       frame_arb,
 
     input  wire       bus_level,
     input  wire       bus_fall,
@@ -46,6 +49,7 @@ module proto_can_timing (
     output wire       can_enable,
     output wire       cfg_valid,
     output wire       bit_tick,
+    output wire       bit_boundary,
     output wire       sample_strobe,
     output reg        sampled_bit,
     output wire       arbitration_lost_now,
@@ -154,7 +158,6 @@ module proto_can_timing (
     //   6-bit target compare -> sample/boundary
     // ---------------------------------------------------------------------
     wire tq_expire;
-    wire bit_boundary;
 
     assign tq_expire =
         active && (brp_count == brp_active_m1);
@@ -265,8 +268,7 @@ module proto_can_timing (
     assign arbitration_lost_now =
         sample_strobe &&
         tx_monitor_active &&
-        ctrl[3] &&
-        (tx_wire_index <= {1'b0, arb_bits_m1}) &&
+        (frame_mode ? frame_arb : (ctrl[3] && tx_wire_index <= {1'b0, arb_bits_m1})) &&
         (tx_level == 1'b1) &&
         (bus_level == 1'b0);
 
@@ -414,7 +416,7 @@ module proto_can_timing (
                 can_enable &&
                 cfg_valid &&
                 bus_fall &&
-                (waiting_hard_sync || (rx_start && ctrl[2]))
+                (frame_sync || waiting_hard_sync || (rx_start && ctrl[2] && !frame_mode))
             ) begin
                 // Hard synchronization: restart the bit time at SOF.
                 active            <= 1'b1;
@@ -443,7 +445,7 @@ module proto_can_timing (
                 end_target_q    <= nominal_end_target;
                 resync_used     <= 1'b0;
 
-                if (ctrl[2]) begin
+                if (ctrl[2] && !frame_mode) begin
                     active            <= 1'b0;
                     synced            <= 1'b0;
                     waiting_hard_sync <= 1'b1;
@@ -507,6 +509,343 @@ module proto_can_timing (
         end
     end
 
+endmodule
+
+`default_nettype wire
+
+`default_nettype none
+`include "proto_isa.vh"
+
+// One blocking Classical CAN transfer. Kept with the CAN timing layer so
+// existing explicit simulation and Tiny Tapeout source lists still work.
+// The CPU holds options, tx_cmd and base stable through completion.
+// All parsing, stuffing and CRC decisions follow the *observed* wire.
+// The same parser thus remains in sync when a transmitter loses arbitration.
+module proto_can_frame (
+    input  wire        clk, rst_n, start, tx_cmd,
+    input  wire [7:0]  options, base,
+    input  wire        cfg_ok, crc_ok,
+    output wire        tx_start, rx_start, hard_sync, arb_field,
+    input  wire        lost_now, bit_tick, sample, last_bit,
+    input  wire        bus_bit, bus_fall, tx_bit,
+    output wire        line_we,
+    output reg         line_bit,
+    output wire        stuff_step,
+    input  wire        stuff_due, stuff_error,
+    output wire        crc_step,
+    input  wire [14:0] crc,
+    output wire        req, we,
+    output wire [7:0]  addr, wdata,
+    input  wire [7:0]  tx_byte,
+    input  wire [6:0]  capture,
+    input  wire        boundary,
+    output reg  [7:0]  status,
+    output wire        done
+);
+    localparam [3:0] IDLE=0, PRIME=1, WAIT_BUS=2, SOF=3, HEADER=4,
+                     DATA=5, CHECK=6, CRC_DEL=7, ACK=8, ACK_DEL=9,
+                     EOF_BITS=10, GAP=11, ERROR_FLAG=12, ERROR_DEL=13,
+                     RECOVER=14, FINISH=15;
+    reg [3:0] phase;
+    reg [5:0] pos;                  // header bit number, then payload bit 0..7
+    reg [3:0] left;                 // CRC/trailer/error/idle counter
+    reg [3:0] dlc;
+    reg       ide, rtr, sending, crc_bad, lost, valid, ack_seen;
+    reg [7:0] result;
+    reg [7:0] tec, rec;
+    reg       bus_off, flag_passive;
+    reg [11:0] budget;
+    reg [6:0] recovery_groups;
+    reg [3:0] offset;
+    reg [1:0] overloads;
+
+    wire silent = !tx_cmd && options[7];
+    wire recovering = !tx_cmd && options == 8'h80;
+    wire passive = tec[7] || rec[7];
+    always @(*) begin
+        case (options[1:0])
+            2'd0: status = result;
+            2'd1: status = tec;
+            2'd2: status = rec;
+            default: status = {3'b000, ack_seen, valid, lost, passive, bus_off};
+        endcase
+    end
+
+    // Free-running nominal bit times qualify idle before TX or RX. A pending
+    // peer SOF has priority over our own launch. The timing block restarts at
+    // that exact synchronized falling edge, without waiting for the next TQ.
+    wire armed = (phase == WAIT_BUS) && (left == 0);
+    assign rx_start = (phase == PRIME);
+    assign tx_start = armed && tx_cmd && bus_bit && boundary;
+    assign hard_sync = armed && bus_fall;
+    assign done = (phase == FINISH);
+    wire header = (phase == HEADER);
+    wire body = header || (phase == DATA);
+    wire last_header = ide ? (pos == 37) : (pos == 17);
+    wire dlc_field = header && (ide ? (pos >= 34) : (pos >= 14));
+    wire [3:0] length = {dlc[2:0], bus_bit};
+    wire stuffing = (phase == SOF) || body || (phase == CHECK) ||
+                    ((phase == CRC_DEL) && stuff_due);
+    assign stuff_step = sample && stuffing;
+    wire logical_bit = stuff_step && !stuff_due;
+    assign crc_step = logical_bit && (phase != CHECK);
+    // Positions 11,12 are RTR/SRR and IDE. Extended RTR is position 31.
+    assign arb_field = header && !stuff_due && (ide ? (pos <= 31) : (pos <= 12));
+
+    // The descriptor holds the arbitration/control field MSB first, with
+    // padding to the next byte, followed by zero to eight whole data bytes.
+    // Read ahead on bit 0 and write on the last bit (at least bit 1).
+    // TX also captures the bus at X+16, so a losing TX can be retried.
+    wire byte_end = (pos[2:0] == 7) || (header && last_header);
+    wire prefetch = sending && logical_bit && body && (pos[2:0] == 0);
+    assign we = logical_bit && body && byte_end;
+    assign req = (rx_start && tx_cmd) || prefetch || we;
+    assign addr = base + {4'b0,offset} +
+                  (we && tx_cmd ? 8'd16 : (prefetch ? 8'd1 : 8'd0));
+    wire [7:0] received = {capture,bus_bit};
+    assign wdata = header && last_header ?
+                   (ide ? {received[5:0],2'b00} : {received[1:0],6'b0}) : received;
+
+    // Registered GPIO updates only at bit boundaries, except idle release.
+    // A pending stuff bit after the final CRC bit precedes the delimiter.
+    assign line_we = (phase == PRIME) || done || (bit_tick && phase != IDLE);
+    always @(*) begin
+        line_bit = 1'b1;
+        if (tx_start)
+            line_bit = 1'b0;
+        else if (sending && stuffing && stuff_due)
+            line_bit = ~last_bit;
+        else if (sending && body)
+            line_bit = tx_byte[~pos[2:0]];
+        else if (sending && phase == CHECK)
+            line_bit = crc[left];
+        else if (!sending && phase == ACK && !crc_bad && !silent)
+            line_bit = 1'b0;
+        else if (phase == ERROR_FLAG && !flag_passive)
+            line_bit = 1'b0;
+    end
+
+    // Overload uses the same six-bit flag and eight-bit delimiter. Bound
+    // the response even if a faulty peer keeps initiating more overloads.
+    wire overload = !bus_bit && ((phase == GAP && left > 1) ||
+                    (phase == ERROR_DEL && left == 1) ||
+                    (phase == EOF_BITS && !sending && left == 1));
+
+    // Errors that require an immediate flag. CRC errors have a deferred
+    // reaction after ACK delimiter. A dominant ACK is expected by a sender.
+    reg [7:0] violation;
+    always @(*) begin
+        violation = `CAN_OK;
+        if (stuffing && stuff_error)
+            violation = `CAN_STUFF_ERR;
+        else if (sending && stuffing && !lost_now && (tx_bit != bus_bit))
+            violation = `CAN_BIT_ERR;
+        else if (phase == SOF && bus_bit)
+            violation = `CAN_FORM_ERR;
+        else if (header && !stuff_due &&
+                 ((pos == 12 && bus_bit && !rtr) ||
+                  (bus_bit && (ide ? (pos == 32 || pos == 33) : pos == 13))))
+            violation = `CAN_FORM_ERR;
+        else if (((phase == CRC_DEL && !stuff_due) || phase == ACK_DEL ||
+                  (phase == EOF_BITS && (sending || left != 1))) && !bus_bit)
+            violation = `CAN_FORM_ERR;
+        else if (phase == ACK && sending && bus_bit)
+            violation = `CAN_ACK_ERR;
+        else if (phase == ACK && !sending && !silent && !crc_bad && bus_bit)
+            violation = `CAN_BIT_ERR;
+        else if (phase == ACK_DEL && crc_bad)
+            violation = `CAN_CRC_ERR;
+    end
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            phase <= IDLE;
+            result <= `CAN_OK;
+            lost <= 0;
+            valid <= 0;
+            ack_seen <= 0;
+            tec <= 0;
+            rec <= 0;
+            bus_off <= 0;
+            sending <= 0;
+            flag_passive <= 0;
+            pos <= 0;
+            left <= 0;
+            ide <= 0;
+            rtr <= 0;
+            dlc <= 0;
+            crc_bad <= 0;
+            budget <= 0;
+            recovery_groups <= 0;
+            offset <= 0;
+            overloads <= 0;
+        end else if (start) begin
+            sending <= 0;
+            lost <= 0;
+            valid <= 0;
+            ack_seen <= 0;
+            crc_bad <= 0;
+            ide <= 0;
+            rtr <= 0;
+            dlc <= 0;
+            pos <= 0;
+            offset <= 0;
+            overloads <= 0;
+            left <= 11;
+            budget <= recovering ? 12'd2048 : {options[6:0],5'b0};
+            recovery_groups <= 0;
+            if (!cfg_ok || (!recovering && !crc_ok) ||
+                (recovering && !bus_off) || (!recovering && base > (tx_cmd ? 8'he0 : 8'hf0))) begin
+                result <= `CAN_BAD_CFG;
+                phase <= FINISH;
+            end else if (bus_off && !recovering) begin
+                result <= `CAN_BUS_OFF;
+                phase <= FINISH;
+            end else begin
+                result <= `CAN_OK;
+                phase <= PRIME;
+            end
+        end else begin
+            if (phase == FINISH)
+                phase <= IDLE;
+            else if (phase == PRIME)
+                phase <= recovering ? RECOVER : WAIT_BUS;
+            else if (tx_start || hard_sync) begin
+                sending <= tx_start;
+                lost <= tx_cmd && !tx_start;
+                phase <= SOF;
+            end else if (sample && phase != IDLE) begin
+                if (overload) begin
+                    if (valid || phase == EOF_BITS) result <= `CAN_OVERLOAD;
+                    if (phase == EOF_BITS) begin
+                        valid <= 1;
+                        if (!silent && rec != 0) rec <= rec > 127 ? 8'd127 : rec - 1'b1;
+                    end
+                    if (overloads == 2 || bus_off) phase <= FINISH;
+                    else begin
+                        flag_passive <= silent;
+                        overloads <= overloads + 1'b1;
+                        phase <= ERROR_FLAG;
+                        left <= 6;
+                    end
+                end else if (violation != `CAN_OK) begin
+                    result <= violation;
+                    flag_passive <= passive || silent;
+                    phase <= ERROR_FLAG;
+                    left <= 6;
+                    if (sending) begin
+                        // Passive transmitter without a peer must not go
+                        // bus-off solely from repeated unacknowledged sends.
+                        if (!(passive && violation == `CAN_ACK_ERR)) begin
+                            if (tec >= 248) begin
+                                tec <= 255;
+                                bus_off <= 1;
+                            end else tec <= tec + 8;
+                        end
+                    end else if (!silent && rec != 255)
+                        rec <= rec + 1'b1;
+                end else if (stuffing && stuff_due) begin
+                    // Dropped by u_bitstuff_rx. No logical state advances.
+                end else case (phase)
+                    WAIT_BUS, RECOVER: begin
+                        budget <= budget - 1'b1;
+                        if (phase == RECOVER && bus_bit && left == 1 && recovery_groups == 127) begin
+                            tec <= 0;
+                            rec <= 0;
+                            bus_off <= 0;
+                            phase <= FINISH;
+                        end else if (budget == 1) begin
+                            result <= `CAN_TIMEOUT;
+                            phase <= FINISH;
+                        end else if (!bus_bit)
+                            left <= 11;
+                        else if (phase == RECOVER && left == 1) begin
+                            recovery_groups <= recovery_groups + 1'b1;
+                            left <= 11;
+                        end else if (left != 0)
+                            left <= left - 1'b1;
+                    end
+                    SOF: phase <= HEADER;
+                    HEADER, DATA: begin
+                        if (lost_now) begin
+                            lost <= 1;
+                            sending <= 0;
+                        end
+                        if (byte_end) offset <= offset + 1'b1;
+                        if (header) begin
+                            pos <= pos + 1'b1;
+                            if (pos == 11 || pos == 31) rtr <= bus_bit;
+                            if (pos == 12) ide <= bus_bit;
+                            if (dlc_field) dlc <= length;
+                            if (last_header) begin
+                                pos <= 0;
+                                if (rtr || length == 0) begin
+                                    phase <= CHECK;
+                                    left <= 14;
+                                end else begin
+                                    phase <= DATA;
+                                    dlc <= (length > 8) ? 4'd8 : length;
+                                end
+                            end
+                        end else if (byte_end) begin
+                            pos <= 0;
+                            dlc <= dlc - 1'b1;
+                            if (dlc == 1) begin
+                                phase <= CHECK;
+                                left <= 14;
+                            end
+                        end else pos <= pos + 1'b1;
+                    end
+                    CHECK: begin
+                        if (bus_bit != crc[left]) crc_bad <= 1;
+                        if (left == 0) phase <= CRC_DEL;
+                        else left <= left - 1'b1;
+                    end
+                    CRC_DEL: phase <= ACK;
+                    ACK: begin
+                        ack_seen <= !bus_bit;
+                        phase <= ACK_DEL;
+                    end
+                    ACK_DEL: begin
+                        phase <= EOF_BITS;
+                        left <= 7;
+                    end
+                    EOF_BITS: begin
+                        if (left == 1) begin
+                            valid <= 1;
+                            result <= lost ? `CAN_LOST : `CAN_OK;
+                            if (sending && tec != 0) tec <= tec - 1'b1;
+                            if (!sending && !silent && rec != 0)
+                                rec <= rec > 127 ? 8'd127 : rec - 1'b1;
+                            phase <= GAP;
+                            left <= 3;
+                        end else left <= left - 1'b1;
+                    end
+                    ERROR_FLAG: begin
+                        if (left == 1) begin
+                            phase <= ERROR_DEL;
+                            left <= 8;
+                            budget <= 64;
+                        end else left <= left - 1'b1;
+                    end
+                    ERROR_DEL: begin
+                        budget <= budget - 1'b1;
+                        if (budget == 1) phase <= FINISH;
+                        else if (!bus_bit) left <= 8;
+                        else if (left == 1) begin
+                            phase <= GAP;
+                            left <= 3;
+                        end else left <= left - 1'b1;
+                    end
+                    GAP: begin
+                        if (left == 1) phase <= FINISH;
+                        else left <= left - 1'b1;
+                    end
+                    default: phase <= FINISH;
+                endcase
+            end
+        end
+    end
 endmodule
 
 `default_nettype wire

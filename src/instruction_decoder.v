@@ -155,6 +155,10 @@ module instruction_decoder (
                                       (arg8[2:0] != 3'b000);
                     `STREAM_TX, `STREAM_RX: begin
                     end
+                    `STREAM_CAN_TX:
+                        instr_legal = !arg8[7] && (arg8[6:0] != 0);
+                    `STREAM_CAN_RX:
+                        instr_legal = (arg8 != 0);
                     `STREAM_STATUS:
                         instr_legal = (arg8[5:0] == 6'b000000);
                     `STREAM_CLEAR:
@@ -183,7 +187,9 @@ module instruction_decoder (
                     `CAN_ARB: begin
                     end
 
-                    `CAN_STATUS, `CAN_PHASE:
+                    `CAN_STATUS:
+                        instr_legal = (arg8[5:0] == 0) || (arg8[5:2] == 4'b1000);
+                    `CAN_PHASE:
                         instr_legal = (arg8[5:0] == 6'b000000);
 
                     `CAN_CLEAR:

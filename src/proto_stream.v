@@ -35,6 +35,17 @@ module proto_stream #(
     input  wire                    can_bit_tick,
     input  wire                    can_sampled_bit,
     input  wire                    can_abort_tx,
+
+    // The mutually exclusive CAN frame sequencer borrows the byte buffers and RX wire history.
+    input  wire                    frame_mode,
+    input  wire                    frame_clear,
+    input  wire                    frame_step,
+    input  wire                    frame_shift,
+    input  wire                    frame_load,
+    output wire [7:0]              frame_tx_byte,
+    output wire [6:0]              frame_capture,
+    output wire                    frame_stuff_due,
+    output wire                    frame_stuff_error,
     output reg                     can_tx_start,
     output reg                     can_rx_start,
     output reg                     can_stop,
@@ -116,6 +127,8 @@ module proto_stream #(
     reg       tx_prefetch_pending;
 
     reg [7:0] rx_byte;
+    assign frame_tx_byte = tx_cur_byte;
+    assign frame_capture = rx_byte[6:0];
     reg       man_phase;
     reg       man_second_hold;
     reg       man_consume_hold;
@@ -213,21 +226,23 @@ module proto_stream #(
     proto_bitstuff u_bitstuff_rx (
         .clk           (clk),
         .rst_n         (rst_n),
-        .clear         (codec_clear),
-        .enable        (cfg_stuff_enable),
+        .clear         (codec_clear | frame_clear),
+        .enable        (cfg_stuff_enable | frame_mode),
         .destuff       (1'b1),
-        .mode_any      (cfg_stuff_any),
-        .threshold     (stuff_threshold),
-        .step          (rx_wire_step),
-        .in_bit        (rx_destuff_in_bit),
+        .mode_any      (cfg_stuff_any | frame_mode),
+        .threshold     (frame_mode ? 3'd5 : stuff_threshold),
+        .step          (rx_wire_step | frame_step),
+        .in_bit        (frame_mode ? gpio_in_bit : rx_destuff_in_bit),
         .out_valid     (rx_bs_out_valid),
         .out_bit       (rx_bs_out_bit),
         .consume_input (),
         .inserted      (),
-        .dropped       (),
+        .dropped       (frame_stuff_due),
         .error_now     (rx_bs_error_now),
         .error         ()
     );
+
+    assign frame_stuff_error = rx_bs_error_now;
 
     wire tx_line_coded_bit;
     assign tx_line_coded_bit = cfg_nrzi_enable ? tx_nrzi_out_bit : tx_bs_out_bit;
@@ -423,6 +438,13 @@ module proto_stream #(
             end else begin
                 case (state)
                     S_IDLE: begin
+                        if (frame_mode) begin
+                            // First read completes during bus qualification.
+                            // Later reads prefetch on the first bit of each byte.
+                            if (dmem_rvalid) tx_next_byte <= dmem_rdata;
+                            if (frame_load) tx_cur_byte <= tx_next_byte;
+                            if (frame_shift) rx_byte <= {rx_byte[6:0], gpio_in_bit};
+                        end
                     end
 
                     S_TX_REQ: begin

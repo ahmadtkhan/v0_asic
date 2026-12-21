@@ -198,8 +198,10 @@
 `define STREAM_CLEAR    3'd5
 // arg = 0.  Clears sticky stream errors and packet codec state.
 
-`define STREAM_RSVD6    3'd6
-`define STREAM_RSVD7    3'd7
+// Framed Classical CAN. X = DMEM base. Timeout in 32-bit-time units.
+// RX bit 7 = listen only. RX 0x80 requests bus-off recovery.
+`define STREAM_CAN_TX   3'd6
+`define STREAM_CAN_RX   3'd7
 
 
 
@@ -230,6 +232,22 @@
 `define CAN_ARB          3'd4
 // arg = arbitration wire-bit count minus one, 0=>1 ... 255=>256.
 
+// CAN_STATUS pages in arg[5:0], destination in arg[7:6].
+`define CAN_PAGE_RESULT  6'h20
+`define CAN_PAGE_TEC     6'h21
+`define CAN_PAGE_REC     6'h22
+`define CAN_PAGE_FLAGS   6'h23
+`define CAN_OK           8'd0
+`define CAN_LOST         8'd1
+`define CAN_TIMEOUT      8'd2
+`define CAN_BAD_CFG      8'd3
+`define CAN_STUFF_ERR    8'd4
+`define CAN_CRC_ERR      8'd5
+`define CAN_FORM_ERR     8'd6
+`define CAN_ACK_ERR      8'd7
+`define CAN_BIT_ERR      8'd8
+`define CAN_BUS_OFF      8'd9
+`define CAN_OVERLOAD     8'd10
 `define CAN_STATUS       3'd5
 // arg[7:6]=REG8 destination; arg[5:0]=0.
 // [0] active

@@ -219,6 +219,23 @@ module protocol_core #(
     wire                     stream_can_rx_start;
     wire                     stream_can_stop;
 
+    // The instruction and X stay stable throughout ST_STREAM_WAIT.
+    wire frame_start = (state == ST_EXEC) && instr_legal && (opcode == `OP_STREAM) &&
+                       ((subop3 == `STREAM_CAN_TX) || (subop3 == `STREAM_CAN_RX));
+    wire frame_mode = (state == ST_STREAM_WAIT) &&
+                      ((subop3 == `STREAM_CAN_TX) || (subop3 == `STREAM_CAN_RX));
+    wire frame_tx_start, frame_rx_start, frame_sync, frame_arb, frame_done;
+    wire frame_line_we, frame_line_bit, frame_crc_step, can_crc_ready;
+    wire frame_step, frame_stuff_due, frame_stuff_error;
+    wire frame_req, frame_we, can_boundary;
+    wire [7:0] frame_tx_byte;
+    wire [6:0] frame_capture;
+    wire [DMEM_AW-1:0] frame_addr;
+    wire [7:0] frame_wdata, frame_status, can_timing_status;
+    wire [31:0] crc_state;
+    wire _unused_crc_high = 1'b0 && &crc_state[31:15];
+    assign can_status = arg8[5] ? frame_status : can_timing_status;
+
     // Combinational datapath temporaries.
     reg [`PROTO_GPIO_W-1:0] next_out;
     reg [`PROTO_GPIO_W-1:0] next_oe;
@@ -386,8 +403,9 @@ module protocol_core #(
         endcase
     end
 
-    assign crc_bit_mux_valid = crc_feed_bit_valid | stream_crc_bit_valid;
-    assign crc_bit_mux       = stream_crc_bit_valid ? stream_crc_bit : crc_feed_bit;
+    assign crc_bit_mux_valid = crc_feed_bit_valid | stream_crc_bit_valid | frame_crc_step;
+    assign crc_bit_mux       = frame_mode ? gpio_in[cfg_in_pin] :
+                               (stream_crc_bit_valid ? stream_crc_bit : crc_feed_bit);
 
     proto_crc_lfsr u_crc_lfsr (
         .clk             (clk),
@@ -399,15 +417,33 @@ module protocol_core #(
         .xor_we          (crc_xor_we),
         .byte_sel        (crc_byte_sel),
         .cfg_data        (crc_cfg_data),
-        .state_reset     (crc_state_reset),
+        .state_reset     (crc_state_reset | frame_start),
         .feed_byte_start (crc_feed_byte_start),
         .feed_byte_data  (crc_feed_byte_data),
         .feed_bit_valid  (crc_bit_mux_valid),
         .feed_bit        (crc_bit_mux),
         .busy            (),
         .done            (crc_done),
-        .state_value     (),
+        .state_value     (crc_state),
+        .can_crc_ready   (can_crc_ready),
         .result_value    (crc_result_value)
+    );
+
+    proto_can_frame u_frame (
+        .clk(clk), .rst_n(rst_n), .start(frame_start),
+        .tx_cmd(subop3 == `STREAM_CAN_TX), .options(arg8), .base(x_reg),
+        .cfg_ok(can_enable && can_cfg_valid), .crc_ok(can_crc_ready),
+        .tx_start(frame_tx_start), .rx_start(frame_rx_start), .hard_sync(frame_sync),
+        .arb_field(frame_arb), .lost_now(can_arbitration_lost_now),
+        .bit_tick(can_bit_tick), .sample(can_sample_strobe),
+        .last_bit(can_sampled_bit), .bus_bit(gpio_in[cfg_in_pin]),
+        .bus_fall(gpio_fall[cfg_in_pin]), .tx_bit(gpio_out[cfg_out_pin]),
+        .line_we(frame_line_we), .line_bit(frame_line_bit),
+        .stuff_step(frame_step), .stuff_due(frame_stuff_due),
+        .stuff_error(frame_stuff_error), .crc_step(frame_crc_step), .crc(crc_state[14:0]),
+        .req(frame_req), .we(frame_we), .addr(frame_addr), .wdata(frame_wdata),
+        .tx_byte(frame_tx_byte), .capture(frame_capture), .boundary(can_boundary),
+        .status(frame_status), .done(frame_done)
     );
 
     proto_can_timing u_can_timing (
@@ -424,19 +460,23 @@ module protocol_core #(
         .arb_we               (can_arb_we),
         .arb_bits_m1_data     (can_arb_data),
         .clear_status         (can_clear),
-        .tx_start             (stream_can_tx_start),
-        .rx_start             (stream_can_rx_start),
-        .stream_stop          (stream_can_stop),
+        .tx_start             (stream_can_tx_start | frame_tx_start),
+        .rx_start             (stream_can_rx_start | frame_rx_start),
+        .stream_stop          (stream_can_stop | frame_done),
+        .frame_mode           (frame_mode),
+        .frame_sync           (frame_sync),
+        .frame_arb            (frame_arb),
         .bus_level            (gpio_in[cfg_in_pin]),
         .bus_fall             (gpio_fall[cfg_in_pin]),
         .tx_level             (gpio_out[cfg_out_pin]),
         .can_enable           (can_enable),
         .cfg_valid            (can_cfg_valid),
         .bit_tick             (can_bit_tick),
+        .bit_boundary         (can_boundary),
         .sample_strobe        (can_sample_strobe),
         .sampled_bit          (can_sampled_bit),
         .arbitration_lost_now (can_arbitration_lost_now),
-        .status               (can_status),
+        .status               (can_timing_status),
         .last_phase_error     (can_phase_error)
     );
 
@@ -451,6 +491,15 @@ module protocol_core #(
         .can_bit_tick   (can_bit_tick),
         .can_sampled_bit(can_sampled_bit),
         .can_abort_tx   (can_arbitration_lost_now),
+        .frame_mode     (frame_mode),
+        .frame_clear    (frame_start),
+        .frame_step     (frame_step),
+        .frame_shift    (frame_crc_step),
+        .frame_load     (frame_tx_start | frame_we),
+        .frame_tx_byte  (frame_tx_byte),
+        .frame_capture  (frame_capture),
+        .frame_stuff_due(frame_stuff_due),
+        .frame_stuff_error(frame_stuff_error),
         .can_tx_start   (stream_can_tx_start),
         .can_rx_start   (stream_can_rx_start),
         .can_stop       (stream_can_stop),
@@ -825,7 +874,16 @@ module protocol_core #(
 
         // While a blocking STREAM command is active, the stream engine owns the
         // single-port DMEM and may update the configured output pin on each tick.
-        if (state == ST_STREAM_WAIT) begin
+        if (frame_mode) begin
+            dmem_req   = frame_req;
+            dmem_we    = frame_we;
+            dmem_addr  = frame_addr;
+            dmem_wdata = frame_wdata;
+            if (frame_line_we) begin
+                next_out[cfg_out_pin] = frame_line_bit;
+                out_changed = 1'b1;
+            end
+        end else if (state == ST_STREAM_WAIT) begin
             dmem_req   = stream_dmem_req;
             dmem_we    = stream_dmem_we;
             dmem_addr  = stream_dmem_addr;
@@ -1057,7 +1115,7 @@ module protocol_core #(
 
                             `OP_STREAM: begin
                                 case (subop3)
-                                    `STREAM_TX, `STREAM_RX: begin
+                                    `STREAM_TX, `STREAM_RX, `STREAM_CAN_TX, `STREAM_CAN_RX: begin
                                         state <= ST_STREAM_WAIT;
                                     end
 
@@ -1188,7 +1246,7 @@ module protocol_core #(
                 end
 
                 ST_STREAM_WAIT: begin
-                    if (stream_done) begin
+                    if (frame_mode ? frame_done : stream_done) begin
                         // Stream protocol errors are reported through
                         // STREAM_STATUS rather than turning malformed external
                         // traffic into a core/ISA fault.
