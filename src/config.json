@@ -91,6 +91,15 @@
     "u_protocol_top.u_dmem.u_dmem_sram VPWR VGND VDDARRAY! VSS!"
   ],
   "PDN_CFG": "dir::pdn_cfg.tcl",
+  "MAGIC_GDS_FLATGLOB": [
+      "lvsres_*",
+      "*_CELL_SUB*",
+      "VIA_M1_*",
+      "VIA_M2_*",
+      "RSC_*",
+      "*_CELL_CORNER*",
+      "*_BITKIT_CORNER*"
+  ],
   "MAGIC_MACRO_STD_CELL_SOURCE": "PDK",
   "ERROR_ON_MAGIC_DRC": false,
   "ERROR_ON_ILLEGAL_OVERLAPS": false,
